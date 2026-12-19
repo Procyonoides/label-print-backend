@@ -5,7 +5,8 @@ from typing import Literal, Optional
 from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 from fastapi.middleware.cors import CORSMiddleware
-import win32print
+import printing
+from printing import send_raw
 from label_qc import DARKNESS_RANGE, SPEED_RANGE, build_zpl
 import label_template
 import label_ruler
@@ -51,61 +52,80 @@ def health():
 
 @app.get("/api/printers", dependencies=[Depends(current_user)])
 def list_printers():
-    flags = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
-    printers = win32print.EnumPrinters(flags)
-    return {"printers": [p[2] for p in printers]}
+    return {"printers": printing.list_printers()}
+
+
+
+# ---------- Cetak ----------
+# Tiap jenis cetakan punya 2 endpoint dengan isi permintaan yang sama:
+#   /api/print-…  → server membuat ZPL lalu langsung mengirim ke printer di PC server
+#   /api/zpl/…    → server hanya membuat ZPL; browser meneruskannya ke print agent di PC-nya sendiri
+# (field `printer` di /api/zpl/… boleh ada, diabaikan)
+
+def send_or_500(printer: str, zpl: str):
+    try:
+        send_raw(printer, zpl.encode("utf-8"))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Gagal kirim ke printer {printer!r}: {e}")
+
+
+Method = Optional[Literal["T", "D"]]   # T = thermal transfer, D = direct thermal, None = ikuti printer
+Speed = Optional[int]
+Darkness = Optional[int]
+
+
+# ---------- Tes printer (kotak KIRI/KANAN) ----------
+
+TEST_ZPL = (
+    "^XA"
+    "^PW832"
+    "^LH0,0"
+    "^FO8,8^GB400,584,3^FS"
+    "^FO424,8^GB400,584,3^FS"
+    "^FO30,40^A0N,50,50^FDKIRI^FS"
+    "^FO446,40^A0N,50,50^FDKANAN^FS"
+    "^XZ"
+)
+
 
 class PrintTestRequest(BaseModel):
     printer: str
 
 
-def send_raw(printer_name: str, data: bytes):
-    handle = win32print.OpenPrinter(printer_name)
-    try:
-        win32print.StartDocPrinter(handle, 1, ("Label", None, "RAW"))
-        try:
-            win32print.StartPagePrinter(handle)
-            win32print.WritePrinter(handle, data)
-            win32print.EndPagePrinter(handle)
-        finally:
-            win32print.EndDocPrinter(handle)
-    finally:
-        win32print.ClosePrinter(handle)
+@app.post("/api/zpl/test", dependencies=[Depends(current_user)])
+def zpl_test():
+    return {"zpl": TEST_ZPL}
 
 
 @app.post("/api/print-test", dependencies=[Depends(current_user)])
 def print_test(req: PrintTestRequest):
-    zpl = (
-        "^XA"
-        "^PW832"
-        "^LH0,0"
-        "^FO8,8^GB400,584,3^FS"
-        "^FO424,8^GB400,584,3^FS"
-        "^FO30,40^A0N,50,50^FDKIRI^FS"
-        "^FO446,40^A0N,50,50^FDKANAN^FS"
-        "^XZ"
-    )
-    try:
-        send_raw(req.printer, zpl.encode("utf-8"))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Gagal kirim ke printer {req.printer!r}: {e}")
+    send_or_500(req.printer, TEST_ZPL)
     return {"status": "sent"}
 
 
-class PrintRulerRequest(BaseModel):
+# ---------- Penggaris kalibrasi ----------
+
+class RulerJob(BaseModel):
+    method: Method = None
+
+
+class PrintRulerRequest(RulerJob):
     printer: str
-    method: Optional[Literal["T", "D"]] = None
+
+
+@app.post("/api/zpl/ruler", dependencies=[Depends(current_user)])
+def zpl_ruler(req: RulerJob):
+    return {"zpl": label_ruler.ruler_zpl(req.method)}
 
 
 @app.post("/api/print-ruler", dependencies=[Depends(current_user)])
 def print_ruler(req: PrintRulerRequest):
     """Tes cetak penggaris (mm) untuk mengukur posisi label di kertas (kalibrasi)."""
-    try:
-        send_raw(req.printer, label_ruler.ruler_zpl(req.method).encode("utf-8"))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Gagal kirim ke printer {req.printer!r}: {e}")
+    send_or_500(req.printer, label_ruler.ruler_zpl(req.method))
     return {"status": "sent"}
 
+
+# ---------- QC PASS layout lama (label_qc.py) ----------
 
 class QcLabel(BaseModel):
     model: str
@@ -118,25 +138,34 @@ class QcLabel(BaseModel):
     copies: int = 1
 
 
-class PrintQcRequest(BaseModel):
-    printer: str
+class QcJob(BaseModel):
     labels: list[QcLabel]
     # None = ikuti pengaturan printer
-    speed: Optional[int] = Field(default=None, ge=SPEED_RANGE[0], le=SPEED_RANGE[1])
-    darkness: Optional[int] = Field(default=None, ge=DARKNESS_RANGE[0], le=DARKNESS_RANGE[1])
-    method: Optional[Literal["T", "D"]] = None   # T = thermal transfer, D = direct thermal
+    speed: Speed = Field(default=None, ge=SPEED_RANGE[0], le=SPEED_RANGE[1])
+    darkness: Darkness = Field(default=None, ge=DARKNESS_RANGE[0], le=DARKNESS_RANGE[1])
+    method: Method = None
+
+
+class PrintQcRequest(QcJob):
+    printer: str
+
+
+def qc_zpl(req: QcJob) -> str:
+    labels = []
+    for lb in req.labels:
+        labels += [lb.model_dump()] * lb.copies   # ulangi sesuai copies
+    return build_zpl(labels, speed=req.speed, darkness=req.darkness, method=req.method)
+
+
+@app.post("/api/zpl/qc", dependencies=[Depends(current_user)])
+def zpl_qc(req: QcJob):
+    return {"zpl": qc_zpl(req)}
 
 
 @app.post("/api/print-qc", dependencies=[Depends(current_user)])
 def print_qc(req: PrintQcRequest):
-    labels = []
-    for lb in req.labels:
-        labels += [lb.model_dump()] * lb.copies   # ulangi sesuai copies
-    zpl = build_zpl(labels, speed=req.speed, darkness=req.darkness, method=req.method)
-    try:
-        send_raw(req.printer, zpl.encode("utf-8"))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Gagal kirim ke printer {req.printer!r}: {e}")
+    zpl = qc_zpl(req)
+    send_or_500(req.printer, zpl)
     return {"status": "sent", "zpl": zpl}
 
 
@@ -151,31 +180,39 @@ class TemplateBarcode(BaseModel):
     rotate: bool = False
 
 
-class PrintTemplateRequest(BaseModel):
-    printer: str
+class TemplateJob(BaseModel):
     copies: int = Field(ge=1, le=5000)
     width: int = Field(ge=8)               # ukuran gambar (dots), dibuat browser (lib/labelRaster.ts)
     height: int = Field(ge=8)
     bytesPerRow: int
     hex: str
     barcodes: list[TemplateBarcode] = []
-    speed: Optional[int] = Field(default=None, ge=SPEED_RANGE[0], le=SPEED_RANGE[1])
-    darkness: Optional[int] = Field(default=None, ge=DARKNESS_RANGE[0], le=DARKNESS_RANGE[1])
-    method: Optional[Literal["T", "D"]] = None
+    speed: Speed = Field(default=None, ge=SPEED_RANGE[0], le=SPEED_RANGE[1])
+    darkness: Darkness = Field(default=None, ge=DARKNESS_RANGE[0], le=DARKNESS_RANGE[1])
+    method: Method = None
 
 
-@app.post("/api/print-template", dependencies=[Depends(current_user)])
-def print_template(req: PrintTemplateRequest):
-    """Print dari Designer: satu gambar label, copies label."""
+class PrintTemplateRequest(TemplateJob):
+    printer: str
+
+
+def template_zpl(req: TemplateJob) -> str:
+    """Designer: satu gambar label, copies label."""
     # label lebih besar dari label fisik (50 × 74 mm) akan terpotong / menimpa kolom sebelah
     err = label_template.check_job(req.model_dump())
     if err:
         raise HTTPException(400, err)
-    zpl = label_template.build_template_zpl(req.model_dump(), req.copies, req.speed, req.darkness, req.method)
-    try:
-        send_raw(req.printer, zpl.encode("utf-8"))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Gagal kirim ke printer {req.printer!r}: {e}")
+    return label_template.build_template_zpl(req.model_dump(), req.copies, req.speed, req.darkness, req.method)
+
+
+@app.post("/api/zpl/template", dependencies=[Depends(current_user)])
+def zpl_template(req: TemplateJob):
+    return {"zpl": template_zpl(req), "rows": (req.copies + 1) // 2}
+
+
+@app.post("/api/print-template", dependencies=[Depends(current_user)])
+def print_template(req: PrintTemplateRequest):
+    send_or_500(req.printer, template_zpl(req))
     return {"status": "sent", "rows": (req.copies + 1) // 2}
 
 
@@ -191,17 +228,19 @@ class LabelJob(BaseModel):
     copies: int = Field(default=1, ge=1, le=999)
 
 
-class PrintLabelsRequest(BaseModel):
-    printer: str
+class LabelsJob(BaseModel):
     labels: list[LabelJob] = Field(min_length=1, max_length=2000)
-    speed: Optional[int] = Field(default=None, ge=SPEED_RANGE[0], le=SPEED_RANGE[1])
-    darkness: Optional[int] = Field(default=None, ge=DARKNESS_RANGE[0], le=DARKNESS_RANGE[1])
-    method: Optional[Literal["T", "D"]] = None
+    speed: Speed = Field(default=None, ge=SPEED_RANGE[0], le=SPEED_RANGE[1])
+    darkness: Darkness = Field(default=None, ge=DARKNESS_RANGE[0], le=DARKNESS_RANGE[1])
+    method: Method = None
 
 
-@app.post("/api/print-labels", dependencies=[Depends(current_user)])
-def print_labels(req: PrintLabelsRequest):
-    """Print dari halaman Print dengan template Designer: tiap baris data = satu gambar label."""
+class PrintLabelsRequest(LabelsJob):
+    printer: str
+
+
+def labels_zpl(req: LabelsJob) -> tuple[str, int]:
+    """Halaman Print dengan template Designer: tiap baris data = satu gambar label. → (zpl, jumlah label)"""
     jobs = [lb.model_dump() for lb in req.labels]
     for i, job in enumerate(jobs):
         err = label_template.check_job(job)
@@ -210,9 +249,17 @@ def print_labels(req: PrintLabelsRequest):
     total = sum(j["copies"] for j in jobs)
     if total > 5000:
         raise HTTPException(400, f"Terlalu banyak label sekaligus ({total}); maksimal 5000")
-    zpl = label_template.build_labels_zpl(jobs, req.speed, req.darkness, req.method)
-    try:
-        send_raw(req.printer, zpl.encode("utf-8"))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Gagal kirim ke printer {req.printer!r}: {e}")
+    return label_template.build_labels_zpl(jobs, req.speed, req.darkness, req.method), total
+
+
+@app.post("/api/zpl/labels", dependencies=[Depends(current_user)])
+def zpl_labels(req: LabelsJob):
+    zpl, total = labels_zpl(req)
+    return {"zpl": zpl, "labels": total, "rows": (total + 1) // 2, "bytes": len(zpl)}
+
+
+@app.post("/api/print-labels", dependencies=[Depends(current_user)])
+def print_labels(req: PrintLabelsRequest):
+    zpl, total = labels_zpl(req)
+    send_or_500(req.printer, zpl)
     return {"status": "sent", "labels": total, "rows": (total + 1) // 2, "bytes": len(zpl)}

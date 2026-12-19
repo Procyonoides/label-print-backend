@@ -8,6 +8,10 @@ __pycache__/
 # Dibuat otomatis saat uvicorn jalan; backup lewat Pengaturan → Database. JANGAN di-commit.
 data/
 
+# Hasil build print agent (.\build_agent.ps1 → dist\LabelPrintAgent.exe); dibuat ulang kapan saja
+build/
+dist/
+
 # Pengaturan lokal (kalau nanti dipakai)
 .env
 .env.*
