@@ -22,3 +22,6 @@ dist/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Alamat folder server untuk deploy.ps1 (beda tiap PC developer)
+.deploy-target

@@ -19,6 +19,7 @@ import api_templates
 import api_data
 import api_import
 import api_backup
+import api_agent
 import api_live
 import auth
 from auth import current_user
@@ -40,6 +41,7 @@ app.include_router(auth.users_router)
 app.include_router(api_templates.router)
 app.include_router(api_data.router)
 app.include_router(api_import.router)
+app.include_router(api_agent.router)
 app.include_router(api_backup.router)
 app.include_router(api_live.router)
 

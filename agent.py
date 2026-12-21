@@ -12,14 +12,21 @@ Menjalankan saat development (venv aktif, di folder label-print-backend):
 Swagger: http://127.0.0.1:3101/docs
 
 Sebagai exe (.\build_agent.ps1 → dist\LabelPrintAgent.exe, tanpa jendela):
-    LabelPrintAgent.exe              jalankan + daftarkan jalan otomatis saat login Windows
-    LabelPrintAgent.exe --stop       hentikan agent yang sedang jalan (mis. sebelum ganti exe baru)
+    LabelPrintAgent.exe              pasang / update + jalankan + jalan otomatis saat login Windows
+    LabelPrintAgent.exe --stop       hentikan agent yang sedang jalan
     LabelPrintAgent.exe --uninstall  hentikan + hapus dari jalan otomatis
 Log: %LOCALAPPDATA%\\LabelPrintAgent\\agent.log
+
+PASANG & UPDATE SENDIRI (0.3.0): exe selalu dipasang di %LOCALAPPDATA%\\Programs\\LabelPrintAgent\\.
+Double-click exe dari tempat lain (mis. hasil download dari aplikasi: Pengaturan → Info → Download agent)
+→ agent lama (versi berapa pun) dihentikan, exe ini menyalin dirinya ke folder itu, jalan otomatis
+diarahkan ke sana, lalu dijalankan. Jadi update = download versi baru + double-click, tanpa --stop manual.
 """
 import ctypes
 import json
 import os
+import shutil
+import time
 import socket
 import subprocess
 import sys
@@ -35,7 +42,7 @@ from pydantic import BaseModel, Field
 
 import printing
 
-AGENT_VERSION = "0.2.0"
+AGENT_VERSION = "0.3.0"
 HOST = "127.0.0.1"   # hanya bisa dipanggil dari PC ini sendiri, bukan dari PC lain di jaringan
 PORT = int(os.environ.get("LABEL_AGENT_PORT", "3101"))   # port lain hanya untuk tes
 
@@ -46,6 +53,10 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"   # program yang jala
 RUN_NAME = os.environ.get("LABEL_AGENT_RUN_NAME", APP_NAME)
 QUIET = os.environ.get("LABEL_AGENT_QUIET") == "1"
 LOG_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME
+# tempat exe dipasang (tanpa hak admin); LABEL_AGENT_INSTALL_DIR hanya untuk tes
+INSTALL_DIR = Path(os.environ.get("LABEL_AGENT_INSTALL_DIR",
+                                  Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Programs" / APP_NAME))
+INSTALLED_EXE = INSTALL_DIR / f"{APP_NAME}.exe"
 
 app = FastAPI(title="Label Print Agent", version=AGENT_VERSION)
 
@@ -138,11 +149,11 @@ def port_busy() -> bool:
         return s.connect_ex((HOST, PORT)) == 0
 
 
-def set_autostart(on: bool):
-    """Daftarkan / hapus exe ini dari program yang jalan otomatis saat user login (registry HKCU, tanpa admin)."""
+def set_autostart(on: bool, exe: Path | None = None):
+    """Daftarkan / hapus exe dari program yang jalan otomatis saat user login (registry HKCU, tanpa admin)."""
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
         if on:
-            winreg.SetValueEx(key, RUN_NAME, 0, winreg.REG_SZ, f'"{sys.executable}" --autostart')
+            winreg.SetValueEx(key, RUN_NAME, 0, winreg.REG_SZ, f'"{exe or sys.executable}" --autostart')
         else:
             try:
                 winreg.DeleteValue(key, RUN_NAME)
@@ -150,14 +161,53 @@ def set_autostart(on: bool):
                 pass
 
 
-def stop_others() -> bool:
+def stop_others(names: set[str] | None = None) -> bool:
     """Hentikan LabelPrintAgent.exe lain (exe onefile = 2 proses: pembuka + isinya, keduanya bukan kita)."""
-    exe = Path(sys.executable).name
-    r = subprocess.run(
-        ["taskkill", "/F", "/IM", exe, "/FI", f"PID ne {os.getpid()}", "/FI", f"PID ne {os.getppid()}"],
-        capture_output=True, text=True, creationflags=subprocess.CREATE_NO_WINDOW,
-    )
-    return "SUCCESS" in r.stdout.upper()
+    stopped = False
+    for exe in names or {Path(sys.executable).name}:
+        r = subprocess.run(
+            ["taskkill", "/F", "/IM", exe, "/FI", f"PID ne {os.getpid()}", "/FI", f"PID ne {os.getppid()}"],
+            capture_output=True, text=True, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        stopped |= "SUCCESS" in r.stdout.upper()
+    return stopped
+
+
+def same_file(a: Path, b: Path) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def install() -> None:
+    """Dijalankan dari luar INSTALL_DIR: ganti agent lama dengan exe ini, lalu jalankan dari INSTALL_DIR."""
+    old = running_agent()
+    # agent lama bisa bernama LabelPrintAgent.exe (biasa) atau nama file download ini (mis. "LabelPrintAgent (1).exe")
+    stop_others({f"{APP_NAME}.exe", Path(sys.executable).name})
+    for _ in range(40):   # tunggu port & file exe lama lepas
+        if not port_busy():
+            break
+        time.sleep(0.25)
+    if port_busy():
+        message(f"Agent lama tidak bisa dihentikan (port {PORT} masih dipakai). Hentikan lewat Task Manager "
+                "(tab Details, semua LabelPrintAgent.exe), lalu double-click lagi.", error=True)
+        return
+    INSTALL_DIR.mkdir(parents=True, exist_ok=True)
+    for i in range(40):
+        try:
+            shutil.copy2(sys.executable, INSTALLED_EXE)
+            break
+        except OSError as e:   # exe lama masih terkunci sebentar setelah prosesnya mati
+            if i == 39:
+                message(f"Gagal menyalin agent ke {INSTALLED_EXE}:\n{e}", error=True)
+                return
+            time.sleep(0.25)
+    set_autostart(True, INSTALLED_EXE)
+    prev = old.get("version") if old else ""
+    # exe onefile menjalankan exe onefile lain: tanpa PYINSTALLER_RESET_ENVIRONMENT exe baru bisa memakai
+    # folder sementara (_MEI…) milik proses ini, yang dihapus begitu proses ini selesai
+    subprocess.Popen([str(INSTALLED_EXE), "--installed", prev or "-"], cwd=INSTALL_DIR, close_fds=True,
+                     env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"},
+                     creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW)
+    print(f"Dipasang ke {INSTALLED_EXE} (sebelumnya: {prev or 'tidak jalan'})", flush=True)
 
 
 def main():
@@ -177,6 +227,10 @@ def main():
             message("Agent dihentikan." if stopped else "Agent tidak sedang jalan.")
         return
 
+    # exe dijalankan dari tempat lain (Downloads, flashdisk, folder lama) → pasang / update ke INSTALL_DIR
+    if FROZEN and "--autostart" not in args and "--installed" not in args and not same_file(sys.executable, INSTALLED_EXE):
+        return install()
+
     other = running_agent()
     if other:
         # sudah jalan (mis. exe diklik lagi) → jangan jalan dobel
@@ -190,11 +244,14 @@ def main():
     computer = socket.gethostname()
     print(f"Label Print Agent {AGENT_VERSION} di http://{HOST}:{PORT}  (PC: {computer})", flush=True)
     if FROZEN:
-        set_autostart(True)   # exe dipindah ke folder lain → cukup dijalankan sekali lagi dari tempat baru
+        set_autostart(True)   # selalu menunjuk exe yang sedang jalan (= INSTALLED_EXE)
         if "--autostart" not in args:
             # dijalankan manual (double-click): beri tahu, tanpa menahan agent (kotak pesan di thread lain)
+            prev = args[args.index("--installed") + 1] if "--installed" in args and len(args) > args.index("--installed") + 1 else "-"
+            head = (f"Agent diperbarui: versi {prev} → {AGENT_VERSION}.\n\n" if prev not in ("-", AGENT_VERSION)
+                    else f"Agent versi {AGENT_VERSION} terpasang.\n\n" if "--installed" in args else "")
             info = (
-                f"Agent jalan di latar belakang (PC: {computer}).\n\n"
+                head + f"Agent jalan di latar belakang (PC: {computer}).\n\n"
                 "Otomatis jalan setiap Windows nyala.\n"
                 f"Log: {log or 'konsol'}\n\n"
                 "Untuk menghentikan: LabelPrintAgent.exe --stop\n"

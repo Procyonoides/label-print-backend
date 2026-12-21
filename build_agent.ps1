@@ -17,5 +17,8 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "Build GAGAL (kode $LASTEXITCODE)" -ForegroundColor Red
     exit $LASTEXITCODE
 }
+# versi agent -> dist\LabelPrintAgent.version (dibaca server: /api/agent/latest, untuk tautan "Update agent")
+$version = & venv\Scripts\python.exe -c "import agent; print(agent.AGENT_VERSION)"
+[IO.File]::WriteAllText("$PSScriptRoot\dist\LabelPrintAgent.version", $version.Trim())
 Write-Host ''
-Write-Host 'Selesai:' (Resolve-Path dist\LabelPrintAgent.exe) -ForegroundColor Green
+Write-Host 'Selesai:' (Resolve-Path dist\LabelPrintAgent.exe) "versi $version" -ForegroundColor Green
