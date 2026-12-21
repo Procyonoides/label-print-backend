@@ -8,14 +8,16 @@ sedangkan kolom database memakai gaya Python (width_mm, updated_at).
 """
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import literal_column
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
+from starlette.concurrency import run_in_threadpool
 
 from auth import Auth, current_user, require_admin
 from db import TemplateRow, get_session, now_iso
+from lbl_import import LblError, read_lbl
 from live import from_thread, manager
 
 router = APIRouter(prefix="/api/templates", tags=["templates"], dependencies=[Depends(current_user)])
@@ -113,3 +115,21 @@ def delete_template(
         from_thread(manager.broadcast, {"type": "template-deleted", "templateId": template_id, "by": auth.name},
                     x_conn_id)
     return {"status": "deleted"}
+
+
+MAX_LBL_BYTES = 60 * 1024 * 1024   # file .lbl asli paling besar ±11 MB (gambar disimpan tanpa kompresi)
+
+
+@router.post("/import-lbl")
+async def import_lbl(request: Request):
+    """Body = isi file ZebraDesigner .lbl mentah. Hanya dibaca → objek dalam mm (lihat lbl_import.py);
+    frontend yang menyusunnya jadi template dan menyimpannya seperti template baru biasa."""
+    data = await request.body()
+    if len(data) > MAX_LBL_BYTES:
+        raise HTTPException(status_code=413, detail="File terlalu besar")
+    try:
+        return await run_in_threadpool(read_lbl, data)   # ±0,1–1 detik: jangan menahan WebSocket
+    except LblError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        raise HTTPException(status_code=400, detail="File .lbl tidak bisa dibaca (format belum dikenal)")

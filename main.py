@@ -1,10 +1,14 @@
 import asyncio
+import os
+from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import Literal, Optional
 
 from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
+from fastapi.staticfiles import StaticFiles
 import printing
 from printing import send_raw
 from label_qc import DARKNESS_RANGE, SPEED_RANGE, build_zpl
@@ -13,6 +17,7 @@ import label_ruler
 from db import init_db
 import api_templates
 import api_data
+import api_import
 import api_backup
 import api_live
 import auth
@@ -34,6 +39,7 @@ app.include_router(auth.router)
 app.include_router(auth.users_router)
 app.include_router(api_templates.router)
 app.include_router(api_data.router)
+app.include_router(api_import.router)
 app.include_router(api_backup.router)
 app.include_router(api_live.router)
 
@@ -263,3 +269,36 @@ def print_labels(req: PrintLabelsRequest):
     zpl, total = labels_zpl(req)
     send_or_500(req.printer, zpl)
     return {"status": "sent", "labels": total, "rows": (total + 1) // 2, "bytes": len(zpl)}
+
+
+# ---------------------------------------------------------------------------
+# Frontend hasil build (npm run build) disajikan langsung oleh backend:
+# cukup buka http://<IP server>:3100, tanpa `npm run dev`.
+# Dipasang PALING AKHIR supaya semua /api/... dan /ws tetap didahulukan.
+FRONTEND_DIR = Path(os.environ.get(
+    "LABEL_FRONTEND_DIR",
+    Path(__file__).resolve().parent.parent / "label-print-frontend" / "dist",
+))
+
+
+class Frontend(StaticFiles):
+    """index.html jangan di-cache browser, supaya setelah build ulang cukup F5.
+    File di assets/ namanya berisi hash (berubah tiap build), jadi aman di-cache."""
+
+    async def get_response(self, path, scope):
+        res = await super().get_response(path, scope)
+        if res.media_type == "text/html":
+            res.headers["Cache-Control"] = "no-cache"
+        return res
+
+
+if (FRONTEND_DIR / "index.html").is_file():
+    app.mount("/", Frontend(directory=FRONTEND_DIR, html=True), name="frontend")
+else:
+    @app.get("/", include_in_schema=False)
+    def frontend_missing():
+        return PlainTextResponse(
+            f"Frontend belum di-build ({FRONTEND_DIR}).\n"
+            "Jalankan `npm run build` di label-print-frontend, lalu restart uvicorn.\n"
+            "(Selama development tetap bisa pakai `npm run dev` → http://<IP>:5173)"
+        )

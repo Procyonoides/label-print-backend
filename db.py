@@ -18,8 +18,10 @@ DATA_DIR = DB_PATH.parent
 BACKUP_DIR = DATA_DIR / "backups"   # backup otomatis sebelum restore/import
 DB_URL = f"sqlite:///{DB_PATH}"
 
-# check_same_thread=False: FastAPI bisa memakai koneksi dari thread berbeda
-engine = create_engine(DB_URL, connect_args={"check_same_thread": False})
+# check_same_thread=False: FastAPI bisa memakai koneksi dari thread berbeda.
+# timeout=30: kalau database sedang ditulis (mis. import Excel menukar ±650 ribu baris dalam beberapa
+# detik), tunggu sampai selesai daripada langsung error "database is locked".
+engine = create_engine(DB_URL, connect_args={"check_same_thread": False, "timeout": 30})
 
 
 def now_iso() -> str:
@@ -136,6 +138,17 @@ class BarcodeRow(SQLModel, table=True):
     updated_by: Optional[str] = None
 
 
+class ImportLogRow(SQLModel, table=True):
+    """Riwayat import Excel dari halaman Data (siapa, kapan, file apa, hasilnya)."""
+    __tablename__ = "import_log"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    at: str = Field(default_factory=now_iso)
+    by: str
+    files: list[dict] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))   # [{name, kind}]
+    result: dict = Field(default_factory=dict, sa_column=Column(JSON, nullable=False))
+
+
 DATA_TABLES = ["barcodes", "sizes", "colors", "models", "productions"]
 
 # tabel yang TIDAK ikut ditimpa saat restore (akun & sesi login tetap seperti sekarang)
@@ -167,5 +180,5 @@ def get_session():
 
 
 __all__ = ["engine", "init_db", "get_session", "TemplateRow", "UserRow", "SessionRow", "select", "Session",
-           "ProductionRow", "ModelRow", "ColorRow", "SizeRow", "BarcodeRow",
+           "ProductionRow", "ModelRow", "ColorRow", "SizeRow", "BarcodeRow", "ImportLogRow",
            "now_iso", "DB_PATH", "BACKUP_DIR", "ACCOUNT_TABLES", "DATA_TABLES"]

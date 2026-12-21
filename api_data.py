@@ -1,23 +1,23 @@
-"""Endpoint data barcode (halaman Data & Print) + daftar kode model/warna. Semua butuh login.
+"""Endpoint data barcode (halaman Data & Print) + daftar kode model/warna. Semua butuh login. HANYA BACA.
 
-Hak akses (keputusan user 2026-12-17): semua pengguna boleh lihat, tambah, ubah, hapus data & kode.
+Keputusan user 2026-12-21 ("Plan A"): Excel TEMPLATE BARCODE = sumber utama data. Data & kode tidak
+diubah per baris di aplikasi lagi (endpoint tambah/ubah/hapus & /formula dihapus); perubahan masuk
+lewat import Excel (api_import.py, semua pengguna).
 
 Datanya besar (±650 ribu baris), jadi pencarian, filter, dan pembagian halaman dikerjakan di
 server (SQL), browser hanya menerima sebagian baris.
 
 RUMUS BARCODE ditulis SEKALI di FORMULA_SQL dan dipakai untuk: status tiap baris, filter
-"hanya yang bermasalah", dan menghitung barcode saat input data baru (POST /formula).
+"hanya yang bermasalah", dan jumlah baris bermasalah setelah import.
 """
-from typing import Literal, Optional
+from typing import Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy import text
-from sqlmodel import Session, func, select
+from sqlmodel import Session, select
 
-from auth import Auth, current_user
-from db import BarcodeRow, ColorRow, ModelRow, ProductionRow, SizeRow, get_session, now_iso
-from live import from_thread, manager
+from auth import current_user
+from db import ColorRow, ModelRow, ProductionRow, SizeRow, get_session
 
 router = APIRouter(prefix="/api/data", tags=["data"], dependencies=[Depends(current_user)])
 
@@ -74,11 +74,6 @@ def like(q: str) -> str:
     return "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
-def notify_others(x_conn_id: Optional[str], auth: Auth, **info):
-    """Kabari PC lain bahwa data berubah (yang membuka kategori sama akan memuat ulang)."""
-    from_thread(manager.broadcast, {"type": "data-changed", "by": auth.name, **info}, x_conn_id)
-
-
 # ---------- Ringkasan & daftar baris ----------
 
 @router.get("/summary")
@@ -125,115 +120,6 @@ def list_barcodes(
     return {"total": total, "rows": [row_to_api(r) for r in rows]}
 
 
-# ---------- Rumus untuk input baru ----------
-
-class FormulaIn(BaseModel):
-    kind: Literal["G", "P"] = "G"
-    production: str = ""
-    model: str = ""
-    color: str = ""
-    size: str = ""
-    qty: Optional[int] = None
-
-
-@router.post("/formula")
-def formula(f: FormulaIn, session: Session = Depends(get_session)):
-    """Hitung barcode dari rumus untuk isian yang sedang diketik (pakai FORMULA_SQL yang sama)."""
-    params = {"kind": f.kind, "production": f.production.strip(), "model": f.model.strip(),
-              "color": f.color.strip(), "size": f.size.strip(), "qty": f.qty}
-    sql = f"""SELECT {FORMULA_SQL} AS formula, p.code AS pc, m.code AS mc, c.code AS cc,
-                     CASE WHEN :kind = 'G' THEN s.code_genap ELSE s.code_pecahan END AS sc
-              FROM (SELECT :kind AS kind, :production AS production, :model AS model, :color AS color,
-                           :size AS size, :qty AS qty) b {JOINS}"""
-    r = session.execute(text(sql), params).one()
-    missing = [name for name, v in (("production", r.pc), ("model", r.mc), ("warna", r.cc), ("size", r.sc)) if not v]
-    return {"barcode": r.formula if not missing else None, "missing": missing}
-
-
-# ---------- Tambah / ubah / hapus baris ----------
-
-class BarcodeIn(BaseModel):
-    kind: Literal["G", "P"]
-    category: str = Field(min_length=1, max_length=60)
-    production: str = Field(min_length=1, max_length=60)
-    model: str = Field(min_length=1, max_length=200)
-    color: str = Field(min_length=1, max_length=200)
-    size: str = Field(min_length=1, max_length=40)
-    qty: Optional[int] = Field(default=None, ge=0, le=9999)
-    item: str = ""
-    paint: str = ""
-    barcode: str = Field(min_length=1, max_length=64)
-
-
-def clean(b: BarcodeIn) -> dict:
-    d = b.model_dump()
-    for k in ("category", "production", "model", "color", "size", "item", "paint", "barcode"):
-        d[k] = d[k].strip()
-    d["barcode"] = d["barcode"].upper()
-    return d
-
-
-def check_duplicate(session: Session, barcode: str, own_id: Optional[int] = None):
-    """Barcode harus unik: barcode kembar akan bentrok di sistem scan."""
-    stmt = select(BarcodeRow).where(BarcodeRow.barcode == barcode)
-    if own_id is not None:
-        stmt = stmt.where(BarcodeRow.id != own_id)
-    other = session.exec(stmt).first()
-    if other:
-        jenis = "genap" if other.kind == "G" else "pecahan"
-        raise HTTPException(409, f"Barcode {barcode} sudah dipakai ({jenis} {other.category}: "
-                                 f"{other.model} / {other.color} / size {other.size})")
-
-
-def get_api_row(session: Session, row_id: int) -> dict:
-    r = session.execute(text(select_rows("b.id = :id")), {"id": row_id}).one_or_none()
-    if r is None:
-        raise HTTPException(404, "Baris tidak ditemukan (mungkin sudah dihapus orang lain)")
-    return row_to_api(r)
-
-
-@router.post("/barcodes")
-def create_barcode(b: BarcodeIn, auth: Auth = Depends(current_user), session: Session = Depends(get_session),
-                   x_conn_id: Optional[str] = Header(default=None)):
-    d = clean(b)
-    check_duplicate(session, d["barcode"])
-    row = BarcodeRow(**d, created_by=auth.name)
-    session.add(row)
-    session.commit()
-    notify_others(x_conn_id, auth, kind=d["kind"], category=d["category"])
-    return get_api_row(session, row.id)
-
-
-@router.put("/barcodes/{row_id}")
-def update_barcode(row_id: int, b: BarcodeIn, auth: Auth = Depends(current_user),
-                   session: Session = Depends(get_session), x_conn_id: Optional[str] = Header(default=None)):
-    row = session.get(BarcodeRow, row_id)
-    if row is None:
-        raise HTTPException(404, "Baris tidak ditemukan (mungkin sudah dihapus orang lain)")
-    d = clean(b)
-    if d["barcode"] != row.barcode:
-        check_duplicate(session, d["barcode"], row_id)
-    for k, v in d.items():
-        setattr(row, k, v)
-    row.updated_at, row.updated_by = now_iso(), auth.name
-    session.add(row)
-    session.commit()
-    notify_others(x_conn_id, auth, kind=d["kind"], category=d["category"])
-    return get_api_row(session, row_id)
-
-
-@router.delete("/barcodes/{row_id}")
-def delete_barcode(row_id: int, auth: Auth = Depends(current_user), session: Session = Depends(get_session),
-                   x_conn_id: Optional[str] = Header(default=None)):
-    row = session.get(BarcodeRow, row_id)
-    if row is not None:   # sudah tidak ada = dianggap berhasil
-        kind, category = row.kind, row.category
-        session.delete(row)
-        session.commit()
-        notify_others(x_conn_id, auth, kind=kind, category=category)
-    return {"status": "deleted"}
-
-
 # ---------- Daftar kode (model, warna, production, size) ----------
 
 def code_api(r) -> dict:
@@ -252,97 +138,3 @@ def list_codes(session: Session = Depends(get_session)):
         "sizes": [{"label": r.label, "codeGenap": r.code_genap, "codePecahan": r.code_pecahan}
                   for r in session.exec(select(SizeRow).order_by(SizeRow.sort))],
     }
-
-
-class CodeIn(BaseModel):
-    name: str = Field(min_length=1, max_length=200)
-    code: str = Field(min_length=1, max_length=10)
-    longName: Optional[str] = None
-    brand: Optional[str] = None   # hanya untuk model
-
-
-CODE_TABLES = {"models": (ModelRow, BarcodeRow.model, "model"), "colors": (ColorRow, BarcodeRow.color, "warna")}
-
-
-def code_table(kind: str):
-    if kind not in CODE_TABLES:
-        raise HTTPException(404, "Daftar kode tidak dikenal")
-    return CODE_TABLES[kind]
-
-
-def check_code_unique(session: Session, table, c: CodeIn, own_id: Optional[int], label: str):
-    for col, val, what in ((table.name, c.name, "Nama"), (table.code, c.code, "Kode")):
-        stmt = select(table).where(col == val)
-        if own_id is not None:
-            stmt = stmt.where(table.id != own_id)
-        other = session.exec(stmt).first()
-        if other:
-            raise HTTPException(409, f"{what} {label} '{val}' sudah dipakai oleh {other.name} ({other.code})")
-
-
-def clean_code(c: CodeIn, is_model: bool) -> CodeIn:
-    return CodeIn(name=c.name.strip().upper(), code=c.code.strip().upper(),
-                  longName=(c.longName or "").strip() or None,
-                  brand=((c.brand or "").strip().upper() or None) if is_model else None)
-
-
-@router.post("/codes/{kind}")
-def create_code(kind: str, c: CodeIn, auth: Auth = Depends(current_user), session: Session = Depends(get_session),
-                x_conn_id: Optional[str] = Header(default=None)):
-    table, _, label = code_table(kind)
-    c = clean_code(c, table is ModelRow)
-    check_code_unique(session, table, c, None, label)
-    row = table(name=c.name, code=c.code, long_name=c.longName)
-    if table is ModelRow:
-        row.brand = c.brand
-    session.add(row)
-    session.commit()
-    session.refresh(row)
-    from_thread(manager.broadcast, {"type": "codes-changed", "by": auth.name}, x_conn_id)
-    return code_api(row)
-
-
-@router.put("/codes/{kind}/{code_id}")
-def update_code(kind: str, code_id: int, c: CodeIn, auth: Auth = Depends(current_user),
-                session: Session = Depends(get_session), x_conn_id: Optional[str] = Header(default=None)):
-    table, barcode_col, label = code_table(kind)
-    row = session.get(table, code_id)
-    if row is None:
-        raise HTTPException(404, f"Kode {label} tidak ditemukan")
-    c = clean_code(c, table is ModelRow)
-    check_code_unique(session, table, c, code_id, label)
-    renamed = 0
-    if c.name != row.name:
-        # data barcode menyimpan NAMA model/warna → ikut diganti supaya tetap tersambung ke kodenya
-        renamed = session.execute(
-            text(f"UPDATE barcodes SET {barcode_col.key} = :new WHERE {barcode_col.key} = :old"),
-            {"new": c.name, "old": row.name},
-        ).rowcount
-    row.name, row.code, row.long_name = c.name, c.code, c.longName
-    if table is ModelRow:
-        row.brand = c.brand
-    session.add(row)
-    session.commit()
-    session.refresh(row)
-    from_thread(manager.broadcast, {"type": "codes-changed", "by": auth.name}, x_conn_id)
-    if renamed:
-        from_thread(manager.broadcast, {"type": "data-changed", "by": auth.name}, x_conn_id)
-    return {**code_api(row), "renamedRows": renamed}
-
-
-@router.delete("/codes/{kind}/{code_id}")
-def delete_code(kind: str, code_id: int, auth: Auth = Depends(current_user), session: Session = Depends(get_session),
-                x_conn_id: Optional[str] = Header(default=None)):
-    table, barcode_col, label = code_table(kind)
-    row = session.get(table, code_id)
-    if row is None:
-        return {"status": "deleted"}
-    used = session.exec(select(func.count()).select_from(BarcodeRow).where(barcode_col == row.name)).one()
-    if used:
-        jumlah = f"{used:,}".replace(",", ".")   # 1234 → 1.234
-        raise HTTPException(409, f"{label.capitalize()} {row.name} masih dipakai {jumlah} baris data, "
-                                 "hapus/ubah datanya dulu")
-    session.delete(row)
-    session.commit()
-    from_thread(manager.broadcast, {"type": "codes-changed", "by": auth.name}, x_conn_id)
-    return {"status": "deleted"}

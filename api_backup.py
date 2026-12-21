@@ -17,6 +17,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlmodel import Session, delete, func, select
 
+from api_import import import_running
 from api_templates import ROWID, TemplateIn, to_api, upsert
 from auth import Auth, require_admin
 from db import ACCOUNT_TABLES, BACKUP_DIR, DB_PATH, TemplateRow, engine, get_session, init_db, now_iso
@@ -96,6 +97,8 @@ def backup():
 @router.post("/restore")
 async def restore(request: Request):
     """Body = isi file .db mentah (application/octet-stream)."""
+    if import_running():
+        raise HTTPException(status_code=409, detail="Sedang ada import Excel. Tunggu sampai selesai, lalu coba lagi.")
     data = await request.body()
     if len(data) > MAX_RESTORE_BYTES:
         raise HTTPException(status_code=413, detail="File terlalu besar")
