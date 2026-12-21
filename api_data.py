@@ -77,24 +77,40 @@ def like(q: str) -> str:
 # ---------- Ringkasan & daftar baris ----------
 
 @router.get("/summary")
-def summary(session: Session = Depends(get_session)):
-    """Kategori (urutan seperti sheet Excel) + jumlah baris genap/pecahan."""
+def summary(production: str = "", session: Session = Depends(get_session)):
+    """Kategori (urutan seperti sheet Excel) + jumlah baris genap/pecahan, dan daftar production yang ada di data.
+
+    production diisi → jumlah per kategori hanya menghitung production itu (filter halaman Print).
+    Kategori tanpa baris production itu tetap ikut (jumlah 0) supaya tab tidak hilang-muncul.
+    """
     rows = session.execute(text(
-        "SELECT category, kind, COUNT(*) AS n, MIN(id) AS first FROM barcodes GROUP BY category, kind"
+        "SELECT category, kind, production, COUNT(*) AS n, MIN(id) AS first FROM barcodes"
+        " GROUP BY category, kind, production"
     )).all()
     cats: dict[str, dict] = {}
-    for cat, kind, n, first in rows:
+    prods: dict[str, dict] = {}
+    for cat, kind, prod, n, first in rows:
         c = cats.setdefault(cat, {"name": cat, "G": 0, "P": 0, "first": first})
-        c[kind] = n
         c["first"] = min(c["first"], first)
-    ordered = sorted(cats.values(), key=lambda c: c.pop("first") if "first" in c else 0)
-    return {"categories": ordered}
+        if not production or prod == production:
+            c[kind] += n
+        name = prod or ""
+        p = prods.setdefault(name, {"name": name, "G": 0, "P": 0})
+        p[kind] += n
+    ordered = sorted(cats.values(), key=lambda c: c["first"])
+    for c in ordered:
+        del c["first"]
+    # urutan production = urutan di sheet LIST (tabel productions); yang tidak ada di LIST di belakang
+    order = {r.name: i for i, r in enumerate(session.exec(select(ProductionRow).order_by(ProductionRow.id)))}
+    productions = sorted(prods.values(), key=lambda p: (order.get(p["name"], len(order)), p["name"]))
+    return {"categories": ordered, "productions": [p for p in productions if p["name"]]}
 
 
 @router.get("/barcodes")
 def list_barcodes(
     kind: Literal["G", "P"] = "G",
     category: str = "",
+    production: str = "",
     q: str = "",
     field: Literal["all", "model", "color", "size", "barcode", "production"] = "all",
     status: Literal["all", "problem"] = "all",
@@ -107,6 +123,9 @@ def list_barcodes(
     if category:
         where.append("b.category = :category")
         params["category"] = category
+    if production:   # filter production halaman Print (nama persis, mis. HSK R)
+        where.append("b.production = :production")
+        params["production"] = production
     words = q.split()   # beberapa kata = semuanya harus ketemu (di kolom mana saja)
     for i, w in enumerate(words):
         cols = SEARCH_FIELDS[field]
