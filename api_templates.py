@@ -32,7 +32,7 @@ class TemplateIn(BaseModel):
     widthMm: float = Field(gt=0, le=500)
     heightMm: float = Field(gt=0, le=2000)
     elements: list[dict] = []
-    category: Optional[Literal["barcode", "sticker"]] = None   # tab di Designer
+    category: Optional[Literal["barcode", "sticker", "cu"]] = None   # tab di Designer (cu = stiker CU)
 
 
 def to_api(row: TemplateRow) -> dict:
